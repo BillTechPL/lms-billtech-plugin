@@ -59,14 +59,19 @@ class BillTechLinkApiService
 
 		$result = array();
 
+		$appendCustomerInfo = ConfigHelper::checkConfig("billtech.append_customer_info");
+
 		foreach ($json as $idx => $link) {
 			$linkData = $linkDataList[$idx];
-			$link->link = $link->link .
-				'?email=' . urlencode((string) $linkData['email']) .
-				'&name=' . urlencode((string) self::getNameOrSurname($linkData['name'])) .
-				'&surname=' . urlencode((string) self::getNameOrSurname($linkData['lastname'])) .
-				'&utm_content=' . urlencode($isp_id) .
-				'&utm_source=isp';
+			$query = array();
+			if ($appendCustomerInfo) {
+				$query['email'] = (string) $linkData['email'];
+				$query['name'] = (string) self::getNameOrSurname($linkData['name']);
+				$query['surname'] = (string) self::getNameOrSurname($linkData['lastname']);
+			}
+			$query['utm_content'] = (string) $isp_id;
+			$query['utm_source'] = 'isp';
+			$link->link = $link->link . '?' . http_build_query($query);
 			array_push($result, $link);
 		}
 
