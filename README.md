@@ -183,14 +183,13 @@ Każdy przelew tymczasowy posiada `reference_number`, który służy do mapowani
 <details>
   <summary>Sprawdzenie pominiętych wpłat</summary>
 
-Wpłata, której nie da się zapisać w LMS, nie blokuje pozostałych. Wtyczka zapisuje ją w tabeli `billtech_log` jako `ERROR` razem z danymi wpłaty (ID klienta, kwota, tytuł, numer referencyjny):
+Wpłata klienta, którego nie ma w LMS (np. został usunięty na stałe), jest pomijana, żeby nie blokowała pozostałych. Wtyczka zapisuje ją w tabeli `billtech_log` jako `ERROR` z komunikatem **"customer with ID … does not exist in LMS"** i danymi wpłaty (kwota, tytuł, numer referencyjny):
 
 ```sql
 SELECT cdate, description FROM billtech_log WHERE type = 'ERROR' ORDER BY cdate DESC;
 ```
 
-- **"customer with ID … does not exist in LMS"**: klienta o tym ID nie ma w LMS, np. został usunięty na stałe. Wpłatę trzeba zaksięgować ręcznie na właściwego klienta.
-- **"will retry for 24 h after the payment"**: klient istnieje, ale zapis się nie udał. Wtyczka ponawia próbę przy kolejnych uruchomieniach. Jeśli po 24 godzinach od wpłaty nadal się nie uda, pojawi się wpis **"not retried, book it manually"** i wpłatę trzeba zaksięgować ręcznie.
+Taką wpłatę trzeba zaksięgować ręcznie na właściwego klienta.
 </details>
 
 ## Kontakt
