@@ -59,6 +59,8 @@ Istnieją 3 możliwości rozliczania wpłat tymczasowych:
    
         Aby włączyć automatyczne rozliczanie opłat tymczasowych poprzez cashimport, należy ustawić wartość zmiennej `billtech.cashimport_enabled=true`.
 
+        Jeśli przy imporcie mają być też automatycznie rozliczane faktury, zamiast `finances.cashimport_checkinvoices=true` należy ustawić `finances.cashimport_checkinvoices=false` i `billtech.cashimport_checkinvoices=true`. LMS rozlicza faktury, zanim wtyczka usunie wpłatę tymczasową, więc liczy tę samą wpłatę dwa razy i może rozliczyć o jedną fakturę za dużo. Wtyczka rozlicza je dopiero po usunięciu wpłaty tymczasowej, według tych samych zasad co LMS.
+
    2. Po upływie określonej liczby dni (domyślnie jest to 5 dni), wpłaty tymczasowe są automatycznie zamykane jako rozliczone. Odpowiada za to zmienna środowiskowa `billtech.payment_expiration`. 
     
         Aby wpłaty tymczasowe nigdy nie wygasały po upływie zadanego czasu, należy ustawić zmienną `billtech.payment_expiration=never`. 
@@ -93,6 +95,7 @@ Istnieją 3 możliwości rozliczania wpłat tymczasowych:
 | append_customer_info 	  	| boolean    	| true                       	| Opcjonalny parametr. Odpowiada za dodanie danych osobowych podczas procesu tworzenia linków. Skutkuje wygenerowaniem skróconych linków do płatności, które mogą mieć zastosowanie np. w wiadomościach SMS. Wartość początkowa: true                               |
 | branding_enabled      	  	| boolean    	| true                       	| Opcjonalny parametr. Należy ustawić na wartość true, gdy w ramach jednego LMS obsługiwanych jest wiele firm skonfigurowanych jako oddziały. Wartość początkowa: false                                                                                         |
 | cashimport_enabled  	  	| boolean    	| true                       	| Opcjonalny parametr. Umożliwia automatyczne rozliczanie opłat tymczasowych poprzez wyciąg bankowy. Wartość początkowa: true                                                                                                                                	    |
+| cashimport_checkinvoices	| boolean    	| true                       	| Opcjonalny parametr. Przy imporcie wyciągu rozlicza w pełni opłacone faktury, od najstarszej, dopiero po usunięciu wpłat tymczasowych. Zastępuje `finances.cashimport_checkinvoices`, którą trzeba wtedy wyłączyć. Wartość początkowa: false |
 | balance_button_disabled  	| boolean    	| true                       	| Opcjonalny parametr. Umożliwia schowanie przycisku opłacenia salda w panelu klienta. Wartość początkowa: false                                                                                                                                	                |
 | row_buttons_disabled    	| boolean    	| true                       	| Opcjonalny parametr. Umożliwia schowanie przycisków opłacenia przy każdej fakturze w panelu klienta. Wartość początkowa: false                                                                                                                                	|
 
