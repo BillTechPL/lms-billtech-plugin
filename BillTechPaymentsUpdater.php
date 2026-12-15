@@ -2,6 +2,16 @@
 
 class BillTechPaymentsUpdater
 {
+	// The payments search starts this many seconds before last_sync.
+	const SEARCH_OVERLAP = 3600;
+	// How long a payment that failed to save (for a customer that exists) is fetched again.
+	const PAYMENT_RETRY_PERIOD = 86400;
+
+	const PAYMENT_IMPORTED = 'imported';
+	const PAYMENT_EXISTING = 'existing';
+	const PAYMENT_SKIPPED = 'skipped';
+	const PAYMENT_RETRY = 'retry';
+
 	private $linksManager;
 	public $verbose;
 
@@ -66,7 +76,7 @@ class BillTechPaymentsUpdater
 	private
 	function updatePayments()
 	{
-		global $DB, $LMS;
+		global $DB;
 
 		if ($this->verbose) {
 			echo "Updating payments\n";
@@ -77,7 +87,7 @@ class BillTechPaymentsUpdater
 		$last_sync = $this->getLastSync();
 
 		$client = BillTechApiClientFactory::getClient();
-		$path = "/pay/v1/payments/search" . "?fromDate=" . (ConfigHelper::checkConfig("billtech.debug") ? 0 : ($last_sync - 3600));
+		$path = "/pay/v1/payments/search" . "?fromDate=" . (ConfigHelper::checkConfig("billtech.debug") ? 0 : ($last_sync - self::SEARCH_OVERLAP));
 
 		$response = $client->get($path);
 
@@ -90,53 +100,32 @@ class BillTechPaymentsUpdater
 		}
 
 		$payments = json_decode($response->GetBody());
-		$DB->Execute("INSERT INTO billtech_log (cdate, type, description)  VALUES (?NOW?, ?, ?)", array('SYNC_SUCCESS', ''));
-		$DB->BeginTrans();
+
+		if (!is_array($payments)) {
+			$DB->Execute("INSERT INTO billtech_log (cdate, type, description)  VALUES (?NOW?, ?, ?)", array('ERROR', "/pay/v1/payments returned unexpected body\n" . $response->getBody()));
+			return;
+		}
+
 		$DB->Execute("UPDATE billtech_info SET keyvalue = ? WHERE keytype = 'current_sync'", array($now));
-		$customers = array();
 
 		if ($this->verbose) {
 			echo "Found " . count($payments) . " new payments\n";
 		}
 
-		if (!is_array($payments)) {
-			return;
-		}
+		// Each payment is saved in its own transaction: one payment that cannot be saved
+		// must not roll back the others or keep last_sync from moving forward.
+		$customers = array();
+		$stats = array(self::PAYMENT_IMPORTED => 0, self::PAYMENT_EXISTING => 0, self::PAYMENT_SKIPPED => 0, self::PAYMENT_RETRY => 0);
+		$oldestRetryPaidAt = null;
 
 		foreach ($payments as $payment) {
-			$payment->paidAt = strtotime($payment->paidAt);
+			$status = $this->importPayment($payment, $now);
+			$stats[$status]++;
 
-			if (!$payment->userId) {
-				$DB->Execute("INSERT INTO billtech_log (cdate, type, description)  VALUES (?NOW?, ?, ?)", array('ERROR', json_encode($payment)));
-				continue;
-			}
-
-			$ids = BillTechPaymentsUpdater::getBillTechPaymentsFromDb($payment);
-
-			if (!$ids || !count($ids)) {
-				$addbalance = array(
-					'value' => $payment->amount,
-					'type' => 100,
-					'userid' => null,
-					'customerid' => $payment->userId,
-					'comment' => BillTech::CASH_COMMENT.' za: '.$payment->title,
-					'time' => $payment->paidAt,
-					'currency' => 'PLN',
-				);
-
-				$cashid = $this->addBalanceReturnCashIdOrFalse($addbalance);
-				if ($cashid) {
-					$title = isset($payment->title) ? $payment->title : '';
-					$invoiceNumber = isset($payment->invoiceNumber) ? $payment->invoiceNumber : '';
-
-					$amount = str_replace(',', '.', $payment->amount);
-
-					$DB->Execute("INSERT INTO billtech_payments (cashid, ten, document_number, customerid, amount, title, reference_number, cdate, closed, token) "
-						. "VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?)",
-						array($cashid, '', $invoiceNumber, $payment->userId, $amount, $title, $payment->referenceNumber, $payment->paidAt, $payment->token));
-
-					$customers[$payment->userId] = $payment->userId;
-				}
+			if ($status == self::PAYMENT_IMPORTED) {
+				$customers[$payment->userId] = $payment->userId;
+			} elseif ($status == self::PAYMENT_RETRY) {
+				$oldestRetryPaidAt = $oldestRetryPaidAt === null ? $payment->paidAt : min($oldestRetryPaidAt, $payment->paidAt);
 			}
 		}
 
@@ -152,14 +141,148 @@ class BillTechPaymentsUpdater
 			$this->linksManager->updateCustomerBalance($customerid);
 		}
 
-
-		$DB->Execute("UPDATE billtech_info SET keyvalue = ? WHERE keytype='last_sync'", array($now));
-
-		if (is_array($DB->GetErrors()) && sizeof($DB->GetErrors())) {
-			$DB->RollbackTrans();
-		} else {
-			$DB->CommitTrans();
+		$new_last_sync = $now;
+		if ($oldestRetryPaidAt !== null) {
+			// The next search starts at last_sync - SEARCH_OVERLAP: keep the payment to retry inside it.
+			$new_last_sync = max($last_sync, min($now, $oldestRetryPaidAt + self::SEARCH_OVERLAP));
 		}
+
+		$DB->Execute("UPDATE billtech_info SET keyvalue = ? WHERE keytype='last_sync'", array($new_last_sync));
+		$DB->Execute("INSERT INTO billtech_log (cdate, type, description)  VALUES (?NOW?, ?, ?)", array('SYNC_SUCCESS',
+			"fetched: " . count($payments)
+			. ", imported: " . $stats[self::PAYMENT_IMPORTED]
+			. ", already imported: " . $stats[self::PAYMENT_EXISTING]
+			. ", skipped: " . $stats[self::PAYMENT_SKIPPED]
+			. ", to retry: " . $stats[self::PAYMENT_RETRY]));
+	}
+
+	/**
+	 * Books one payment from the BillTech API as a temporary cash entry and records it in billtech_payments.
+	 *
+	 * @return string one of the PAYMENT_* constants
+	 */
+	private function importPayment($payment, $now)
+	{
+		global $DB;
+
+		$paymentJson = json_encode($payment);
+		$payment->paidAt = strtotime($payment->paidAt);
+
+		if (!$payment->userId) {
+			$this->logPaymentError("Payment without userId skipped", $paymentJson);
+			return self::PAYMENT_SKIPPED;
+		}
+
+		$ids = $this->getBillTechPaymentsFromDb($payment);
+		if (is_array($ids) && count($ids)) {
+			return self::PAYMENT_EXISTING;
+		}
+
+		// cash.customerid references customers(id): inserting a payment of a customer missing in LMS fails.
+		// Such a payment will not succeed on retry, so it is skipped and has to be booked manually.
+		if (!$this->customerExists($payment->userId)) {
+			$this->logPaymentError("Payment skipped: customer with ID " . $payment->userId . " does not exist in LMS, book it manually", $paymentJson);
+			return self::PAYMENT_SKIPPED;
+		}
+
+		$errorCountBefore = $this->getDbErrorCount();
+		$DB->BeginTrans();
+
+		$cashid = $this->addBalanceReturnCashIdOrFalse(array(
+			'value' => $payment->amount,
+			'type' => 100,
+			'userid' => null,
+			'customerid' => $payment->userId,
+			'comment' => BillTech::CASH_COMMENT . ' za: ' . $payment->title,
+			'time' => $payment->paidAt,
+			'currency' => 'PLN',
+		));
+
+		if ($cashid) {
+			$title = isset($payment->title) ? $payment->title : '';
+			$invoiceNumber = isset($payment->invoiceNumber) ? $payment->invoiceNumber : '';
+			$amount = str_replace(',', '.', $payment->amount);
+
+			$DB->Execute("INSERT INTO billtech_payments (cashid, ten, document_number, customerid, amount, title, reference_number, cdate, closed, token) "
+				. "VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?)",
+				array($cashid, '', $invoiceNumber, $payment->userId, $amount, $title, $payment->referenceNumber, $payment->paidAt, $payment->token));
+		}
+
+		if ($cashid && !$this->getDbErrorsSince($errorCountBefore)) {
+			$DB->CommitTrans();
+		} else {
+			$DB->RollbackTrans();
+		}
+
+		$errors = $this->getDbErrorsSince($errorCountBefore);
+		if ($cashid && !$errors) {
+			return self::PAYMENT_IMPORTED;
+		}
+
+		$errorText = $errors ? implode("\n", array_map(function ($error) {
+			return $error['error'] . ' [' . $error['query'] . ']';
+		}, $errors)) : 'cash entry not created';
+
+		// The customer exists, so the error may be temporary: try again in the next runs, but not forever.
+		if ($payment->paidAt >= $now - self::PAYMENT_RETRY_PERIOD) {
+			$this->logPaymentError("Payment not imported, will retry for 24 h after the payment: " . $errorText, $paymentJson);
+			return self::PAYMENT_RETRY;
+		}
+
+		$this->logPaymentError("Payment not imported, paid over 24 h ago so not retried, book it manually: " . $errorText, $paymentJson);
+		return self::PAYMENT_SKIPPED;
+	}
+
+	private function customerExists($customerId)
+	{
+		global $DB;
+
+		if (!preg_match('/^[1-9][0-9]{0,9}$/', (string)$customerId)) {
+			return false;
+		}
+
+		return (bool)$DB->GetOne("SELECT 1 FROM customers WHERE id = ?", array($customerId));
+	}
+
+	/**
+	 * A payment stays in the search window for at least SEARCH_OVERLAP, so each problem is logged once.
+	 */
+	private function logPaymentError($message, $paymentJson)
+	{
+		global $DB;
+
+		$description = $message . "\n" . $paymentJson;
+
+		if ($this->verbose) {
+			echo $description . "\n";
+		}
+
+		if (!$DB->GetOne("SELECT 1 FROM billtech_log WHERE type = ? AND description = ?", array('ERROR', $description))) {
+			$DB->Execute("INSERT INTO billtech_log (cdate, type, description)  VALUES (?NOW?, ?, ?)", array('ERROR', $description));
+		}
+	}
+
+	private function getDbErrorCount()
+	{
+		global $DB;
+
+		$errors = $DB->GetErrors();
+		return is_array($errors) ? count($errors) : 0;
+	}
+
+	private function getDbErrorsSince($errorCount)
+	{
+		global $DB;
+
+		$errors = $DB->GetErrors();
+		if (!is_array($errors)) {
+			return array();
+		}
+
+		// With [database] debug enabled LMS adds a 'DEBUG: NOERROR' entry for every successful query.
+		return array_values(array_filter(array_slice($errors, $errorCount), function ($error) {
+			return strpos($error['error'], 'DEBUG:') !== 0;
+		}));
 	}
 
 	private
