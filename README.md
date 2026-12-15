@@ -180,6 +180,18 @@ Każdy przelew tymczasowy posiada `reference_number`, który służy do mapowani
     - Rozwiązanie: Znalezienie procesu na maszynie, zabicie go oraz usunięcie pliku `/tmp/billtech-lock-update-payments-*`.
 </details>
 
+<details>
+  <summary>Sprawdzenie pominiętych wpłat</summary>
+
+Wpłata klienta, którego nie ma w LMS (np. został usunięty na stałe), jest pomijana, żeby nie blokowała pozostałych. Wtyczka zapisuje ją w tabeli `billtech_log` jako `ERROR` z komunikatem **"customer with ID … does not exist in LMS"** i danymi wpłaty (kwota, tytuł, numer referencyjny):
+
+```sql
+SELECT cdate, description FROM billtech_log WHERE type = 'ERROR' ORDER BY cdate DESC;
+```
+
+Taką wpłatę trzeba zaksięgować ręcznie na właściwego klienta.
+</details>
+
 ## Kontakt
 Więcej informacji na temat naszego API można znaleźć na stronie <https://developer.billtech.pl/bill-gateway/latest>. Po dane do połączenia prosimy o wysyłanie wiadomości na adres <lms@billtech.pl>
 

@@ -114,6 +114,13 @@ class BillTechPaymentsUpdater
 			$ids = BillTechPaymentsUpdater::getBillTechPaymentsFromDb($payment);
 
 			if (!$ids || !count($ids)) {
+				// cash.customerid references customers(id): booking a payment of a customer missing in LMS
+				// would fail and roll back the whole batch, so no later payment would ever be imported.
+				if (!$this->customerExists($payment->userId)) {
+					$this->logSkippedPayment($payment);
+					continue;
+				}
+
 				$addbalance = array(
 					'value' => $payment->amount,
 					'type' => 100,
@@ -159,6 +166,37 @@ class BillTechPaymentsUpdater
 			$DB->RollbackTrans();
 		} else {
 			$DB->CommitTrans();
+		}
+	}
+
+	private function customerExists($customerId)
+	{
+		global $DB;
+
+		// customers.id is a 32-bit integer: on PostgreSQL a value out of range would abort the whole transaction.
+		if (!preg_match('/^[1-9][0-9]{0,9}$/', (string)$customerId) || (int)$customerId > 2147483647) {
+			return false;
+		}
+
+		return (bool)$DB->GetOne("SELECT 1 FROM customers WHERE id = ?", array($customerId));
+	}
+
+	/**
+	 * The payment comes back from the API for at least an hour, so it is logged once.
+	 */
+	private function logSkippedPayment($payment)
+	{
+		global $DB;
+
+		$description = "Payment skipped: customer with ID " . $payment->userId
+			. " does not exist in LMS, book it manually\n" . json_encode($payment);
+
+		if ($this->verbose) {
+			echo $description . "\n";
+		}
+
+		if (!$DB->GetOne("SELECT 1 FROM billtech_log WHERE type = ? AND description = ?", array('ERROR', $description))) {
+			$DB->Execute("INSERT INTO billtech_log (cdate, type, description)  VALUES (?NOW?, ?, ?)", array('ERROR', $description));
 		}
 	}
 
